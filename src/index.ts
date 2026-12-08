@@ -8,6 +8,13 @@ export function createApp(bridge = new RosBridge()) {
     string,
     { offStatus: () => void; offPublishers: () => void; subs: Map<string, () => void> }
   >();
+  const requestStarts = new WeakMap<Request, number>();
+  const logRequest = (request: Request, status: number | string, startMs: number) => {
+    const { pathname, search } = new URL(request.url);
+    console.log(
+      `[${new Date().toISOString()}] ${request.method} ${pathname}${search} ${status} ${(performance.now() - startMs).toFixed(1)}ms`,
+    );
+  };
 
   return new Elysia()
     .onStop(() => {
@@ -15,6 +22,8 @@ export function createApp(bridge = new RosBridge()) {
     })
     // ponytail: wildcard CORS (*); switch to an origin allowlist + Vary: Origin if exposed beyond a trusted LAN or if credentials are needed.
     .onRequest(({ request, set }) => {
+      const start = performance.now();
+      requestStarts.set(request, start);
       set.headers['access-control-allow-origin'] = '*';
       if (request.method === 'OPTIONS') {
         set.headers['access-control-allow-methods'] = 'GET, POST, PUT, PATCH, DELETE, OPTIONS';
@@ -23,8 +32,14 @@ export function createApp(bridge = new RosBridge()) {
         set.headers['access-control-max-age'] = '86400';
         set.headers['vary'] = 'Access-Control-Request-Headers';
         set.status = 204;
+        logRequest(request, 204, start);
         return new Response(null, { status: 204 });
       }
+    })
+    .onAfterResponse(({ request, set, responseValue }) => {
+      const start = requestStarts.get(request) ?? performance.now();
+      const status = responseValue instanceof Response ? responseValue.status : (set.status ?? 200);
+      logRequest(request, status, start);
     })
     .onError(({ error, set }) => {
       if (error instanceof RosDisconnectedError) {
