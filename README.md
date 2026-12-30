@@ -1,6 +1,8 @@
 # rest2ros
 
-REST API and web dashboard bridging HTTP/WebSocket clients to ROS 1 and ROS 2 topics and services via `rosbridge_server` and `roslib`, built with TypeScript, Elysia, and Bun.
+REST API and web dashboard bridging HTTP/SSE clients to ROS 1 and ROS 2 topics, services, and actions via `rosbridge_server` and `roslib`, built with **SvelteKit**, **Bun** (`@sveltejs/adapter-bun`), and **Elysia**.
+
+Elysia is mounted at `/api` following the [official SvelteKit integration](https://elysiajs.com/integrations/sveltekit) (`src/routes/api/[...slugs]/+server.ts` forwarding to `app.handle(request)`).
 
 ## Prerequisites
 
@@ -11,17 +13,24 @@ REST API and web dashboard bridging HTTP/WebSocket clients to ROS 1 and ROS 2 to
 
 ```bash
 bun install
+bun run dev
+```
+
+Open `http://localhost:5173` in development, or build and run the standalone Bun server on `http://localhost:3000`:
+
+```bash
+bun run build
 bun run start
 ```
 
-Open `http://localhost:3000` for the dashboard.
-
 ### Scripts
 
-- `bun run start` — run `src/index.ts`
-- `bun run dev` — run with `--hot` reload
-- `bun test` — run unit tests (`src/index.test.ts`)
-- `bun run typecheck` — run `bun check`
+- `bun run dev` — run SvelteKit dev server under Bun (`bun --bun vite dev`)
+- `bun run build` — build production server with `@sveltejs/adapter-bun` (`bun --bun vite build`)
+- `bun run start` — run production build (`bun ./build`)
+- `bun run preview` — preview built app (`bun --bun vite preview`)
+- `bun test` — run unit tests (`src/lib/server/api.test.ts`)
+- `bun run typecheck` — run `svelte-kit sync && svelte-check --tsconfig ./tsconfig.json`
 
 ### Environment Variables
 
@@ -31,10 +40,10 @@ Open `http://localhost:3000` for the dashboard.
 ## Dashboard (`GET /`)
 
 - **Connection Config**: view status, update `ws://` / `wss://` rosbridge URL, and reconnect.
-- **Topics & Monitor**: list/filter available ROS topics and subscribe to live message streams over `/ws`.
+- **Topics & Monitor**: list/filter available ROS topics and subscribe to live message streams over SSE (`/api/topics/stream`).
 - **Publish Topic**: publish one-shot or repeating messages, monitor active repeating publishers, and stop individual topics or all at once.
 - **Services**: list ROS services and invoke them with JSON requests.
-- **Action**: toggle between **ROS 1** (`actionlib`) and **ROS 2** (native action ops), list action servers, send JSON goals, monitor live feedback/results/state over `/ws`, and cancel goals.
+- **Action**: toggle between **ROS 1** (`actionlib`) and **ROS 2** (native action ops), list action servers, send JSON goals, monitor live feedback/results/state over SSE (`/api/events`), and cancel goals.
 
 ## REST API
 
@@ -87,22 +96,19 @@ ROS 1 and ROS 2 actions have incompatible wire protocols in `rosbridge_suite` an
 - `POST /api/actions/goal` — body `{ "action": string, "type": string, "goal"?: {}, "mode"?: "ros1" | "ros2" }`, returns `{ ok: true, goal }`
 - `POST /api/actions/cancel` — body `{ "id"?: string }` (omit or `{}` to cancel all active goals), returns `{ ok: true, canceled: string[] }`
 
-## WebSocket (`/ws`)
+## Real-Time Streaming (SSE)
 
-Used by the dashboard for real-time updates:
+Because Elysia runs inside SvelteKit's `app.handle(request)` route handler, real-time updates use Server-Sent Events (`text/event-stream`):
 
-- Client sends:
-  - `{ "action": "subscribe", "topic": "/chatter", "type": "std_msgs/String" }` (`type` optional)
-  - `{ "action": "unsubscribe", "topic": "/chatter" }`
-- Server pushes:
-  - `{ "type": "status", "data": { connected, url, error } }`
-  - `{ "type": "publishers", "data": [...] }`
-  - `{ "type": "actions", "data": [...] }`
-  - `{ "type": "message", "topic": "/chatter", "data": ..., "ts": 1700000000000 }`
+- `GET /api/events` — streams dashboard state updates with event types:
+  - `event: status` — `{ connected, url, error }`
+  - `event: publishers` — active repeating publishers array
+  - `event: actions` — tracked action goals array
+- `GET /api/topics/stream?topic=/chatter&type=std_msgs/String` (`type` optional) — subscribes to a topic and streams `event: message` with `{ topic, data, ts }`. Unsubscribes automatically when the client disconnects.
 
 ## Shutdown Behavior
 
-On `SIGINT`, `SIGTERM`, `beforeExit`, or `app.stop()`, the server stops all repeating publishers, cancels and cleans up active action goals, unadvertises cached topic publishers, and closes the rosbridge connection.
+On `sveltekit:shutdown`, `SIGINT`, `SIGTERM`, or `beforeExit`, the server stops all repeating publishers, cancels and cleans up active action goals, unadvertises cached topic publishers, closes open SSE streams, and closes the rosbridge connection.
 
 ## ROS 1 & ROS 2 Compatibility
 

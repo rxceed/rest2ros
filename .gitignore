@@ -4,6 +4,8 @@ node_modules
 # output
 out
 dist
+.svelte-kit
+build
 *.tgz
 
 # code coverage

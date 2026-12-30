@@ -90,6 +90,7 @@ export class RosBridge {
   private ros1ActionClients = new Map<string, ActionClient>();
   private actionGoals = new Map<string, TrackedActionGoal>();
   private actionListeners = new Set<(goals: ActionGoalInfo[]) => void>();
+  private closeListeners = new Set<() => void>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private readonly transportFactory?: ITransportFactory;
@@ -307,6 +308,11 @@ export class RosBridge {
     return () => this.actionListeners.delete(listener);
   }
 
+  onClose(listener: () => void): () => void {
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+
   sendActionGoal(
     action: string,
     type: string,
@@ -489,6 +495,10 @@ export class RosBridge {
     this.clearReconnect();
     this.teardownRos();
     this.subscriptions.clear();
+    for (const listener of [...this.closeListeners]) {
+      listener();
+    }
+    this.closeListeners.clear();
   }
 
   private requireConnected(): void {
@@ -619,4 +629,24 @@ export class RosBridge {
       listener(goals);
     }
   }
+}
+
+const globalForBridge = globalThis as typeof globalThis & {
+  __rest2rosBridge?: RosBridge;
+  __rest2rosShutdownRegistered?: boolean;
+};
+
+export function getBridge(): RosBridge {
+  if (!globalForBridge.__rest2rosBridge) {
+    globalForBridge.__rest2rosBridge = new RosBridge();
+  }
+  if (!globalForBridge.__rest2rosShutdownRegistered) {
+    globalForBridge.__rest2rosShutdownRegistered = true;
+    const shutdown = () => globalForBridge.__rest2rosBridge?.close();
+    process.once('sveltekit:shutdown' as NodeJS.Signals, shutdown);
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+    process.once('beforeExit', shutdown);
+  }
+  return globalForBridge.__rest2rosBridge;
 }

@@ -1,19 +1,25 @@
 {
   "name": "rest2ros",
-  "module": "src/index.ts",
   "type": "module",
   "private": true,
   "scripts": {
-    "start": "bun run src/index.ts",
-    "dev": "bun --hot src/index.ts",
+    "dev": "bun --bun vite dev",
+    "build": "bun --bun vite build",
+    "start": "bun ./build",
+    "preview": "bun --bun vite preview",
+    "prepare": "svelte-kit sync || true",
     "test": "bun test",
-    "typecheck": "bun check"
+    "typecheck": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
   },
   "devDependencies": {
-    "@types/bun": "latest"
-  },
-  "peerDependencies": {
-    "typescript": "^7"
+    "@sveltejs/adapter-bun": "^1.0.4",
+    "@sveltejs/kit": "^3.7.0",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "@types/bun": "latest",
+    "svelte": "^5.64.0",
+    "svelte-check": "^4.8.2",
+    "typescript": "^6",
+    "vite": "^8.4.6"
   },
   "dependencies": {
     "elysia": "^1.4.32",
