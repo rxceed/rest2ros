@@ -22,6 +22,10 @@
     h1 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 10px; }
     .badge { font-size: 12px; padding: 3px 9px; border-radius: 999px; font-weight: 600; background: #3f1d1d; color: #fca5a5; }
     .badge.ok { background: #143622; color: #86efac; }
+    .badge.warn { background: #422006; color: #fde68a; }
+    .toggle { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+    .toggle-btn { border: none; border-radius: 0; background: #0f172a; color: var(--muted); padding: 4px 10px; font-size: 12px; font-weight: 600; }
+    .toggle-btn.active { background: #1d4ed8; color: var(--text); }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     main { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; padding: 16px 20px; max-width: 1440px; margin: 0 auto; }
     section { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
@@ -117,6 +121,37 @@
         <pre id="srv-res" hidden></pre>
       </form>
     </section>
+
+    <section>
+      <h2>
+        Action
+        <span class="row">
+          <span class="toggle" role="group" aria-label="Action ROS mode">
+            <button id="act-mode-ros1" type="button" class="toggle-btn active" aria-pressed="true">ROS 1</button>
+            <button id="act-mode-ros2" type="button" class="toggle-btn" aria-pressed="false">ROS 2</button>
+          </span>
+          <button id="refresh-actions" class="secondary" type="button">Refresh Actions</button>
+        </span>
+      </h2>
+      <form id="act-form" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="row">
+          <input id="act-name" list="actions-datalist" type="text" placeholder="/fibonacci" style="flex:1" required />
+          <datalist id="actions-datalist"></datalist>
+          <input id="act-type" type="text" placeholder="actionlib_tutorials/FibonacciAction" style="flex:1" required />
+        </div>
+        <textarea id="act-goal">{}</textarea>
+        <div class="row">
+          <button type="submit">Send Goal</button>
+          <span id="act-status" class="muted"></span>
+        </div>
+      </form>
+
+      <h2 style="margin-top:8px;">
+        Action Goals
+        <button id="cancel-all-acts" class="danger" type="button" disabled>Cancel All</button>
+      </h2>
+      <div id="action-goals" class="list"><div class="item muted">No action goals</div></div>
+    </section>
   </main>
 
   <script>
@@ -148,6 +183,8 @@
           if (msg.data.connected && topicsCache.length === 0) loadTopics();
         } else if (msg.type === 'publishers') {
           renderActivePublishers(msg.data || []);
+        } else if (msg.type === 'actions') {
+          renderActionGoals(msg.data || []);
         } else if (msg.type === 'message') {
           const entry = activeSubs.get(msg.topic);
           if (!entry) return;
@@ -446,6 +483,160 @@
         resBox.hidden = true;
       }
     };
+
+    let actionMode = 'ros1';
+    function setActionMode(mode) {
+      actionMode = mode;
+      const isRos1 = mode === 'ros1';
+      $('act-mode-ros1').className = isRos1 ? 'toggle-btn active' : 'toggle-btn';
+      $('act-mode-ros2').className = isRos1 ? 'toggle-btn' : 'toggle-btn active';
+      $('act-mode-ros1').setAttribute('aria-pressed', String(isRos1));
+      $('act-mode-ros2').setAttribute('aria-pressed', String(!isRos1));
+      $('act-type').placeholder = isRos1
+        ? 'actionlib_tutorials/FibonacciAction'
+        : 'example_interfaces/action/Fibonacci';
+    }
+    $('act-mode-ros1').onclick = () => setActionMode('ros1');
+    $('act-mode-ros2').onclick = () => setActionMode('ros2');
+
+    $('refresh-actions').onclick = async () => {
+      const status = $('act-status');
+      try {
+        const data = await api('/api/actions');
+        const dl = $('actions-datalist');
+        dl.innerHTML = '';
+        for (const a of data.actions || []) {
+          const opt = document.createElement('option');
+          opt.value = a;
+          dl.append(opt);
+        }
+        status.className = 'ok-text';
+        status.textContent = `Loaded ${(data.actions || []).length} action servers`;
+      } catch (err) {
+        status.className = 'err';
+        status.textContent = err.message;
+      }
+    };
+
+    $('act-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const status = $('act-status');
+      try {
+        const goal = JSON.parse($('act-goal').value || '{}');
+        const data = await api('/api/actions/goal', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: $('act-name').value.trim(),
+            type: $('act-type').value.trim(),
+            goal,
+            mode: actionMode,
+          }),
+        });
+        status.className = 'ok-text';
+        status.textContent = `Sent ${data.goal.mode.toUpperCase()} goal ${data.goal.id}`;
+      } catch (err) {
+        status.className = 'err';
+        status.textContent = err.message;
+      }
+    };
+
+    $('cancel-all-acts').onclick = async () => {
+      try {
+        await api('/api/actions/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+      } catch (err) {
+        $('act-status').className = 'err';
+        $('act-status').textContent = err.message;
+      }
+    };
+
+    function renderActionGoals(goals) {
+      const list = $('action-goals');
+      $('cancel-all-acts').disabled = !goals.some((g) => g.state === 'active');
+      if (goals.length === 0) {
+        list.innerHTML = '<div class="item muted">No action goals</div>';
+        return;
+      }
+      list.innerHTML = '';
+      for (const g of goals) {
+        const row = document.createElement('div');
+        row.className = 'item';
+        row.style.flexDirection = 'column';
+        row.style.alignItems = 'stretch';
+
+        const head = document.createElement('div');
+        head.className = 'row';
+        head.style.justifyContent = 'space-between';
+
+        const info = document.createElement('div');
+        info.className = 'meta';
+        const nameEl = document.createElement('div');
+        nameEl.className = 'topic-name';
+        nameEl.textContent = `${g.action} (${g.mode === 'ros1' ? 'ROS 1' : 'ROS 2'})`;
+        const metaEl = document.createElement('div');
+        metaEl.className = 'topic-type';
+        metaEl.textContent = `${g.type} • ${g.id}`;
+        info.append(nameEl, metaEl);
+
+        const right = document.createElement('div');
+        right.className = 'row';
+        const badge = document.createElement('span');
+        badge.className =
+          g.state === 'succeeded'
+            ? 'badge ok'
+            : g.state === 'active' || g.state === 'canceling'
+              ? 'badge warn'
+              : 'badge';
+        badge.textContent = g.state;
+        right.append(badge);
+
+        if (g.state === 'active') {
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = 'danger';
+          cancelBtn.textContent = 'Cancel';
+          cancelBtn.onclick = async () => {
+            try {
+              await api('/api/actions/cancel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: g.id }),
+              });
+            } catch (err) {
+              $('act-status').className = 'err';
+              $('act-status').textContent = err.message;
+            }
+          };
+          right.append(cancelBtn);
+        }
+
+        head.append(info, right);
+        row.append(head);
+
+        if (g.feedback !== null) {
+          const fb = document.createElement('pre');
+          fb.textContent = `feedback: ${JSON.stringify(g.feedback)}`;
+          row.append(fb);
+        }
+        if (g.result !== null) {
+          const res = document.createElement('pre');
+          res.textContent = `result: ${JSON.stringify(g.result)}`;
+          row.append(res);
+        }
+        if (g.error) {
+          const errEl = document.createElement('div');
+          errEl.className = 'err';
+          errEl.textContent = g.error;
+          row.append(errEl);
+        }
+
+        list.append(row);
+      }
+    }
 
     connectWs();
   </script>

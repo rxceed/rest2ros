@@ -1,4 +1,4 @@
-import { Ros, Service, Topic, type ITransportFactory } from 'roslib';
+import { Action, ActionClient, Goal, GoalStatus, Ros, Service, Topic, type ITransportFactory } from 'roslib';
 
 export interface RosStatus {
   connected: boolean;
@@ -30,6 +30,29 @@ export interface ActivePublisher {
 interface PublishTimer extends ActivePublisher {
   interval: ReturnType<typeof setInterval>;
   timeout?: ReturnType<typeof setTimeout>;
+}
+
+export type ActionMode = 'ros1' | 'ros2';
+export type ActionGoalState = 'active' | 'canceling' | 'succeeded' | 'canceled' | 'failed';
+
+export interface ActionGoalInfo {
+  id: string;
+  action: string;
+  type: string;
+  mode: ActionMode;
+  state: ActionGoalState;
+  status: number | null;
+  feedback: unknown;
+  result: unknown;
+  error: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+interface TrackedActionGoal {
+  info: ActionGoalInfo;
+  cancel: () => void;
+  cleanup: () => void;
 }
 
 export class RosDisconnectedError extends Error {
@@ -64,6 +87,9 @@ export class RosBridge {
   private subscriptions = new Set<SubscriptionEntry>();
   private statusListeners = new Set<(status: RosStatus) => void>();
   private publisherListeners = new Set<(publishers: ActivePublisher[]) => void>();
+  private ros1ActionClients = new Map<string, ActionClient>();
+  private actionGoals = new Map<string, TrackedActionGoal>();
+  private actionListeners = new Set<(goals: ActionGoalInfo[]) => void>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private readonly transportFactory?: ITransportFactory;
@@ -128,6 +154,7 @@ export class RosBridge {
       if (this.ros !== ros) return;
       this.stopPublish();
       this.publishers.clear();
+      this.clearActiveActions(false);
       this.emitStatus();
       if (!this.closed) this.scheduleReconnect(ros);
     });
@@ -264,6 +291,187 @@ export class RosBridge {
     });
   }
 
+  getActionServers(timeoutMs = 5000): Promise<string[]> {
+    this.requireConnected();
+    return this.withTimeout(timeoutMs, (resolve, reject) => {
+      this.ros.getActionServers(resolve, (err) => reject(new Error(err)));
+    });
+  }
+
+  getActionGoals(): ActionGoalInfo[] {
+    return Array.from(this.actionGoals.values(), (g) => ({ ...g.info })).reverse();
+  }
+
+  onActionGoalsChange(listener: (goals: ActionGoalInfo[]) => void): () => void {
+    this.actionListeners.add(listener);
+    return () => this.actionListeners.delete(listener);
+  }
+
+  sendActionGoal(
+    action: string,
+    type: string,
+    goal: Record<string, unknown> = {},
+    mode: ActionMode = 'ros1',
+  ): ActionGoalInfo {
+    this.requireConnected();
+    const ros = this.ros;
+
+    if (mode === 'ros1') {
+      const key = `${action}\0${type}`;
+      let client = this.ros1ActionClients.get(key);
+      if (!client) {
+        client = new ActionClient({ ros, serverName: action, actionName: type });
+        this.ros1ActionClients.set(key, client);
+      }
+      const g = new Goal({ actionClient: client, goalMessage: goal });
+      const id = g.goalID;
+      const info: ActionGoalInfo = {
+        id,
+        action,
+        type,
+        mode: 'ros1',
+        state: 'active',
+        status: null,
+        feedback: null,
+        result: null,
+        error: null,
+        startedAt: Date.now(),
+        finishedAt: null,
+      };
+      const cleanup = () => {
+        delete client.goals[id];
+        g.removeAllListeners();
+        if (Object.keys(client.goals).length === 0 && this.ros1ActionClients.get(key) === client) {
+          if (ros.isConnected) client.dispose();
+          this.ros1ActionClients.delete(key);
+        }
+      };
+
+      g.on('status', (st) => {
+        if (info.finishedAt !== null) return;
+        info.status = st.status;
+        this.emitActionGoals();
+      });
+      g.on('feedback', (fb) => {
+        if (info.finishedAt !== null) return;
+        info.feedback = fb;
+        this.emitActionGoals();
+      });
+      g.on('result', (res) => {
+        if (info.finishedAt !== null) return;
+        // ROS 1 actionlib_msgs/GoalStatus: PREEMPTED=2, SUCCEEDED=3, RECALLED=8 (differs from ROS 2 GoalStatus)
+        const code = g.status?.status as number | undefined;
+        if (code === undefined || code === 3) {
+          info.state = 'succeeded';
+        } else if (code === 2 || code === 8) {
+          info.state = 'canceled';
+        } else {
+          info.state = 'failed';
+          info.error = g.status?.text || `Action failed with status ${code}`;
+        }
+        info.status = code ?? info.status;
+        info.result = res;
+        info.finishedAt = Date.now();
+        cleanup();
+        this.trimFinishedGoals();
+        this.emitActionGoals();
+      });
+
+      this.actionGoals.set(id, { info, cancel: () => g.cancel(), cleanup });
+      g.send();
+      this.trimFinishedGoals();
+      this.emitActionGoals();
+      return { ...info };
+    }
+
+    const client = new Action({ ros, name: action, actionType: type });
+    const info: ActionGoalInfo = {
+      id: '',
+      action,
+      type,
+      mode: 'ros2',
+      state: 'active',
+      status: null,
+      feedback: null,
+      result: null,
+      error: null,
+      startedAt: Date.now(),
+      finishedAt: null,
+    };
+    let goalId = '';
+    // roslib's Action.sendGoal uses ros.on(id, ...) without removing listeners on completion.
+    const cleanup = () => {
+      if (goalId) ros.removeAllListeners(goalId);
+    };
+
+    const returnedId = client.sendGoal(
+      goal,
+      (res) => {
+        if (info.finishedAt !== null) return;
+        info.state = 'succeeded';
+        info.status = GoalStatus.STATUS_SUCCEEDED;
+        info.result = res;
+        info.finishedAt = Date.now();
+        cleanup();
+        this.trimFinishedGoals();
+        this.emitActionGoals();
+      },
+      (fb) => {
+        if (info.finishedAt !== null) return;
+        info.feedback = fb;
+        this.emitActionGoals();
+      },
+      (err) => {
+        if (info.finishedAt !== null) return;
+        const canceled = err.startsWith('GoalError: Action was canceled');
+        info.state = canceled ? 'canceled' : 'failed';
+        info.status = canceled
+          ? GoalStatus.STATUS_CANCELED
+          : err.startsWith('GoalError: Action was aborted')
+            ? GoalStatus.STATUS_ABORTED
+            : null;
+        info.error = err;
+        info.finishedAt = Date.now();
+        cleanup();
+        this.trimFinishedGoals();
+        this.emitActionGoals();
+      },
+    );
+    if (!returnedId) {
+      throw new Error('Failed to send ROS 2 action goal');
+    }
+    goalId = returnedId;
+    info.id = goalId;
+    if (info.finishedAt !== null) {
+      cleanup();
+    }
+    this.actionGoals.set(goalId, { info, cancel: () => client.cancelGoal(goalId), cleanup });
+    this.trimFinishedGoals();
+    this.emitActionGoals();
+    return { ...info };
+  }
+
+  cancelActionGoal(id?: string): string[] {
+    this.requireConnected();
+    if (id !== undefined) {
+      const entry = this.actionGoals.get(id);
+      if (!entry || entry.info.state !== 'active') return [];
+      entry.info.state = 'canceling';
+      entry.cancel();
+      this.emitActionGoals();
+      return [id];
+    }
+    const canceled: string[] = [];
+    for (const [goalId, entry] of this.actionGoals) {
+      if (entry.info.state !== 'active') continue;
+      entry.info.state = 'canceling';
+      entry.cancel();
+      canceled.push(goalId);
+    }
+    if (canceled.length > 0) this.emitActionGoals();
+    return canceled;
+  }
+
   stopPublish(topic?: string): string[] {
     if (topic === undefined) {
       const stopped = [...this.publishTimers.keys()];
@@ -322,6 +530,7 @@ export class RosBridge {
 
   private teardownRos(): void {
     this.stopPublish();
+    this.clearActiveActions(true);
     for (const entry of this.subscriptions) {
       entry.handle?.unsubscribe(entry.onMessage);
       entry.handle = undefined;
@@ -331,6 +540,37 @@ export class RosBridge {
     }
     this.publishers.clear();
     this.ros?.close();
+  }
+
+  private clearActiveActions(cancelOnRos: boolean): void {
+    let changed = false;
+    for (const entry of this.actionGoals.values()) {
+      if (entry.info.state === 'active' || entry.info.state === 'canceling') {
+        if (cancelOnRos && this.ros?.isConnected) {
+          entry.cancel();
+        }
+        entry.info.state = 'canceled';
+        entry.info.error = 'Connection closed';
+        entry.info.finishedAt = Date.now();
+        entry.cleanup();
+        changed = true;
+      }
+    }
+    for (const client of this.ros1ActionClients.values()) {
+      if (this.ros?.isConnected) client.dispose();
+    }
+    this.ros1ActionClients.clear();
+    if (changed) this.emitActionGoals();
+  }
+
+  // ponytail: keep last 50 action goals in memory; add persistence or pagination if history must survive restarts.
+  private trimFinishedGoals(max = 50): void {
+    for (const [id, entry] of this.actionGoals) {
+      if (this.actionGoals.size <= max) break;
+      if (entry.info.finishedAt !== null) {
+        this.actionGoals.delete(id);
+      }
+    }
   }
 
   private scheduleReconnect(ros: Ros): void {
@@ -370,6 +610,13 @@ export class RosBridge {
     const publishers = this.getActivePublishers();
     for (const listener of this.publisherListeners) {
       listener(publishers);
+    }
+  }
+
+  private emitActionGoals(): void {
+    const goals = this.getActionGoals();
+    for (const listener of this.actionListeners) {
+      listener(goals);
     }
   }
 }

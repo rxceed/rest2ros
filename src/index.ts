@@ -6,7 +6,12 @@ const dashboardUrl = new URL('./dashboard.html', import.meta.url);
 export function createApp(bridge = new RosBridge()) {
   const wsCleanups = new Map<
     string,
-    { offStatus: () => void; offPublishers: () => void; subs: Map<string, () => void> }
+    {
+      offStatus: () => void;
+      offPublishers: () => void;
+      offActions: () => void;
+      subs: Map<string, () => void>;
+    }
   >();
   const requestStarts = new WeakMap<Request, number>();
   const logRequest = (request: Request, status: number | string, startMs: number) => {
@@ -148,6 +153,50 @@ export function createApp(bridge = new RosBridge()) {
         }),
       },
     )
+    .get('/api/actions', async ({ set }) => {
+      try {
+        return { actions: await bridge.getActionServers() };
+      } catch (err) {
+        if (err instanceof RosDisconnectedError) throw err;
+        set.status = 502;
+        return { error: err instanceof Error ? err.message : 'Failed to fetch action servers' };
+      }
+    })
+    .get('/api/actions/goals', () => ({ goals: bridge.getActionGoals() }))
+    .post(
+      '/api/actions/goal',
+      ({ body }) => {
+        const goal = bridge.sendActionGoal(
+          body.action,
+          body.type,
+          body.goal ?? {},
+          body.mode ?? 'ros1',
+        );
+        return { ok: true, goal };
+      },
+      {
+        body: t.Object({
+          action: t.String({ minLength: 1 }),
+          type: t.String({ minLength: 1 }),
+          goal: t.Optional(t.Record(t.String(), t.Unknown())),
+          mode: t.Optional(t.Union([t.Literal('ros1'), t.Literal('ros2')])),
+        }),
+      },
+    )
+    .post(
+      '/api/actions/cancel',
+      ({ body }) => {
+        const canceled = bridge.cancelActionGoal(body?.id);
+        return { ok: true, canceled };
+      },
+      {
+        body: t.Optional(
+          t.Object({
+            id: t.Optional(t.String({ minLength: 1 })),
+          }),
+        ),
+      },
+    )
     .ws('/ws', {
       body: t.Union([
         t.Object({
@@ -168,9 +217,13 @@ export function createApp(bridge = new RosBridge()) {
         const offPublishers = bridge.onPublishersChange((publishers) => {
           ws.send({ type: 'publishers', data: publishers });
         });
-        wsCleanups.set(ws.id, { offStatus, offPublishers, subs });
+        const offActions = bridge.onActionGoalsChange((goals) => {
+          ws.send({ type: 'actions', data: goals });
+        });
+        wsCleanups.set(ws.id, { offStatus, offPublishers, offActions, subs });
         ws.send({ type: 'status', data: bridge.getStatus() });
         ws.send({ type: 'publishers', data: bridge.getActivePublishers() });
+        ws.send({ type: 'actions', data: bridge.getActionGoals() });
       },
       message(ws, msg) {
         const state = wsCleanups.get(ws.id);
@@ -192,6 +245,7 @@ export function createApp(bridge = new RosBridge()) {
         if (!state) return;
         state.offStatus();
         state.offPublishers();
+        state.offActions();
         for (const unsub of state.subs.values()) unsub();
         wsCleanups.delete(ws.id);
       },

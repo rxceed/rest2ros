@@ -34,6 +34,7 @@ Open `http://localhost:3000` for the dashboard.
 - **Topics & Monitor**: list/filter available ROS topics and subscribe to live message streams over `/ws`.
 - **Publish Topic**: publish one-shot or repeating messages, monitor active repeating publishers, and stop individual topics or all at once.
 - **Services**: list ROS services and invoke them with JSON requests.
+- **Action**: toggle between **ROS 1** (`actionlib`) and **ROS 2** (native action ops), list action servers, send JSON goals, monitor live feedback/results/state over `/ws`, and cancel goals.
 
 ## REST API
 
@@ -77,6 +78,15 @@ Any new publish to a topic replaces an existing repeating publish on that same t
 - `GET /api/services` — returns `{ services: string[] }`
 - `POST /api/services/call` — body `{ "service": string, "type": string, "request"?: {} }`, returns `{ ok: true, service, response }`
 
+### Actions
+
+ROS 1 and ROS 2 actions have incompatible wire protocols in `rosbridge_suite` and `roslib`, so action requests accept an optional `mode` (`"ros1"` default or `"ros2"`):
+
+- `GET /api/actions` — returns `{ actions: string[] }` (via `rosapi/action_servers`)
+- `GET /api/actions/goals` — returns `{ goals: [{ id, action, type, mode, state, status, feedback, result, error, startedAt, finishedAt }] }`
+- `POST /api/actions/goal` — body `{ "action": string, "type": string, "goal"?: {}, "mode"?: "ros1" | "ros2" }`, returns `{ ok: true, goal }`
+- `POST /api/actions/cancel` — body `{ "id"?: string }` (omit or `{}` to cancel all active goals), returns `{ ok: true, canceled: string[] }`
+
 ## WebSocket (`/ws`)
 
 Used by the dashboard for real-time updates:
@@ -87,11 +97,12 @@ Used by the dashboard for real-time updates:
 - Server pushes:
   - `{ "type": "status", "data": { connected, url, error } }`
   - `{ "type": "publishers", "data": [...] }`
+  - `{ "type": "actions", "data": [...] }`
   - `{ "type": "message", "topic": "/chatter", "data": ..., "ts": 1700000000000 }`
 
 ## Shutdown Behavior
 
-On `SIGINT`, `SIGTERM`, `beforeExit`, or `app.stop()`, the server stops all repeating publishers, unadvertises cached topic publishers, and closes the rosbridge connection.
+On `SIGINT`, `SIGTERM`, `beforeExit`, or `app.stop()`, the server stops all repeating publishers, cancels and cleans up active action goals, unadvertises cached topic publishers, and closes the rosbridge connection.
 
 ## ROS 1 & ROS 2 Compatibility
 
@@ -100,4 +111,7 @@ Because `rest2ros` communicates solely via `roslib` (`v2.1.0`) over the `rosbrid
 - **Message & service type strings:** On ROS 2, `rosbridge_suite`'s `ros_loader` accepts both 3-part (`std_msgs/msg/String`) and 2-part (`std_msgs/String`) type strings, though ROS 2 `rosapi` returns 3-part types (`pkg/msg/Type`).
 - **Payload schemas differ across ROS 1 / ROS 2:** Message fields must match the target ROS distribution (for example, `std_msgs/Header.stamp` uses `secs`/`nsecs` in ROS 1 vs `sec`/`nanosec` in ROS 2, and `Header` no longer has `seq` in ROS 2).
 - **`rosapi` namespace requirement:** `roslib` queries `rosapi/topics` and `rosapi/services` as relative names; on ROS 2 this resolves to `/rosapi/topics` and `/rosapi/services` as long as `rosbridge_websocket` runs in the root `/` namespace (the default) alongside the `rosapi` node.
+- **Actions (breaking difference — mode toggle required):** Unlike topics and services, ROS 1 and ROS 2 actions are incompatible on the wire in `roslib@2.1.0` and `rosbridge_suite`:
+  - **ROS 1 (`mode: "ros1"`):** uses `ActionClient` + `Goal` over 5 `actionlib` topics (`<action>/goal`, `cancel`, `status`, `feedback`, `result`) with `${actionName}Goal`/`Feedback`/`Result` types (e.g. `actionlib_tutorials/FibonacciAction`) and `actionlib_msgs/GoalStatus` (`PREEMPTED=2`, `SUCCEEDED=3`, `RECALLED=8`).
+  - **ROS 2 (`mode: "ros2"`):** uses `Action` with dedicated `rosbridge` v2 ops (`send_action_goal`, `cancel_action_goal`, `action_feedback`, `action_result`), types like `example_interfaces/action/Fibonacci`, and `action_msgs/GoalStatus` (`SUCCEEDED=4`, `CANCELED=5`, `ABORTED=6`).
 - **QoS & verification scope:** `rest2ros` uses `roslib`'s default `Topic` options without custom ROS 2 QoS profiles, which may not match strict non-default ROS 2 QoS policies. Compatibility here is verified by inspecting `roslib` and `rosbridge_suite` source; automated tests run against a mock transport rather than live ROS 1/ROS 2 instances.
